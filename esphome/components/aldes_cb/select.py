@@ -1,96 +1,84 @@
-"""select: air_mode_set, ecs_mode_set — worauf "Air senden"/"ECS senden" zugreift.
+"""Generic select bound to an ``aldes_cb.values`` key.
 
-ESPHome-select-Komponenten liefern Optionsnamen; der Baustein arbeitet mit dem
-Rohwert (Index). Beide Richtungen laufen im Main-Loop:
-
-  PAC -> select   IndexSink-Callback -> ControlSelect::publish_index()
-  HA  -> PAC      ControlSelect::control(size_t) -> sink.control(index)
-
-`aldes_cb::ControlSelect` haengt an `control(size_t)` den Sink an, damit die
-Umlaute der Optionsliste nicht ueber einen Textvergleich zurueckgefunden werden
-muessen. Gesendet wird erst mit dem Knopf "Send air"/"Send ECS"; bis dahin
-merkt sich der Baustein die Auswahl.
+``options`` are the HA labels. ``raw_values`` maps each option index to the
+protocol's raw value (default: 0, 1, 2, ...). The read side publishes the raw
+value through ``ControlSelect::publish_raw``; the write side queues
+``request_write_raw``.
 """
 
 import esphome.codegen as cg
 from esphome.components import select
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, ENTITY_CATEGORY_CONFIG
 from esphome.helpers import cpp_string_escape
 
-from . import CONF_ALDES_CB_ID, PLATFORM_SCHEMA_BASE, AldesCB, IndexSink, new_sink, sink_schema
+from . import (
+    CONF_ALDES_CB_ID,
+    CONF_ALDES_VALUE,
+    CONF_OPTIONS,
+    CONF_RAW_VALUES,
+    PLATFORM_SCHEMA_BASE,
+    ControlSelect,
+    ValueSink,
+    new_sink,
+    sink_schema,
+)
 
 DEPENDENCIES = ["aldes_cb"]
 
-CONF_AIR_MODE = "air_mode_set"
-CONF_ECS_MODE = "ecs_mode_set"
 
-# Texte wie pico.AIR_MODES / pico.ECS_MODES, Reihenfolge = Rohwert.
-AIR_MODES = [
-    "Arrêt",
-    "Chauffage · Confort",
-    "Chauffage · Éco",
-    "Chauffage · Programme A",
-    "Chauffage · Programme B",
-    "Clim · Confort",
-    "Clim · Boost",
-    "Clim · Programme C",
-    "Clim · Programme D",
-]
-ECS_MODES = ["Arrêt", "Marche", "Boost"]
+def _validate_select(config):
+    raw_values = config.get(CONF_RAW_VALUES, list(range(len(config[CONF_OPTIONS]))))
+    if len(raw_values) != len(config[CONF_OPTIONS]):
+        raise cv.Invalid("raw_values length must match options")
+    return config
 
-aldes_cb_ns = cg.esphome_ns.namespace("aldes_cb")
-CONTROL_SELECT = aldes_cb_ns.class_("ControlSelect", select.Select)
 
-# Die Plattform selbst ist kein Geraet: die ID bleibt leer, die Entitaeten
-# tragen ihre eigenen IDs (wie ld2410/sensor.py).
-PLATFORM_SCHEMA = PLATFORM_SCHEMA_BASE.extend(
-    {cv.GenerateID(CONF_ID): cv.declare_id(cg.EntityBase)}
-)
-
-CONFIG_SCHEMA = PLATFORM_SCHEMA.extend(
-    {
-        cv.Optional(CONF_AIR_MODE): select.select_schema(
-            CONTROL_SELECT, entity_category=ENTITY_CATEGORY_CONFIG
-        ).extend(sink_schema(IndexSink)),
-        cv.Optional(CONF_ECS_MODE): select.select_schema(
-            CONTROL_SELECT, entity_category=ENTITY_CATEGORY_CONFIG
-        ).extend(sink_schema(IndexSink)),
-    }
+CONFIG_SCHEMA = cv.All(
+    select.select_schema(ControlSelect)
+    .extend(PLATFORM_SCHEMA_BASE)
+    .extend(
+        {
+            cv.Required(CONF_ALDES_VALUE): cv.string,
+            cv.Required(CONF_OPTIONS): cv.All(cv.ensure_list(cv.string), cv.Length(min=1)),
+            cv.Optional(CONF_RAW_VALUES): cv.All(cv.ensure_list(cv.uint32_t), cv.Length(min=1)),
+        }
+    )
+    .extend(sink_schema(ValueSink)),
+    _validate_select,
 )
 
 
-async def _wire(config, key, setter, names):
+async def to_code(config):
+    name = config[CONF_ALDES_VALUE]
+    raw_values = config.get(CONF_RAW_VALUES, list(range(len(config[CONF_OPTIONS]))))
     parent = await cg.get_variable(config[CONF_ALDES_CB_ID])
-    sub = config[key]
-    sink = await new_sink(IndexSink, parent, sub)
-    var = await select.new_select(sub, options=names)
+    sink = await new_sink(ValueSink, parent, config)
+    var = await select.new_select(config, options=config[CONF_OPTIONS])
+
     cg.add(
-        sink.set_options(
+        var.set_raw_values(
             cg.RawExpression(
-                "std::vector<std::string>{"
-                + ", ".join(cpp_string_escape(n) for n in names)
+                "std::vector<uint32_t>{"
+                + ", ".join(str(value) for value in raw_values)
                 + "}"
             )
         )
     )
-    # PAC -> HA: Index (NAN = unbekannt) auf den statischen Text abbilden.
+    cg.add(parent.add_value_sink(name, sink))
     cg.add(
-        sink.add_on_state_callback(
-            cg.RawExpression(f"[{var}](float value) {{ {var}->publish_index(value); }}")
+        sink.add_on_value_callback(
+            cg.RawExpression(
+                f"[](float value, uint32_t raw, bool valid) "
+                f"{{ {var}->publish_raw(valid ? raw : NAN); }}"
+            )
         )
     )
-    # HA -> PAC (control(size_t) der Unterklasse) landet als Rohwert im Sink.
+    name_lit = cpp_string_escape(name)
     cg.add(
         var.set_sink_index_callback(
-            cg.RawExpression(f"[{sink}](size_t index) {{ {sink}->control(index); }}")
+            cg.RawExpression(
+                f"[](size_t index) "
+                f"{{ {parent}->request_write_raw({name_lit}, {var}->raw_value(index)); }}"
+            )
         )
     )
-    cg.add(getattr(parent, setter)(sink))
-
-
-async def to_code(config):
-    if CONF_AIR_MODE in config:
-        await _wire(config, CONF_AIR_MODE, "set_air_select", AIR_MODES)
-    if CONF_ECS_MODE in config:
-        await _wire(config, CONF_ECS_MODE, "set_ecs_select", ECS_MODES)

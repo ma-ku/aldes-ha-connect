@@ -1,15 +1,14 @@
-# ESPHome based clone of Aldes ConnectBox clone based on ESP32-S3 
-#
-# Based on the ongoing work in 
+# ESPHome based clone of Aldes ConnectBox clone based on ESP32-S3
+# Based on the ongoing work in
 #   https://github.com/kikisarem/aldes-pilot-community
 #
 # Credit goes mainly to the great folks getting this protocol analysed and
 # mapped to HomeAssistant
 #
-# Vor dem ersten Build:
-#   * wifi: SSID/Passwort und die statische Adresse unten anpassen
-#   * api: encryption: key erzeugen (leer lassen, `esphome config` schlaegt
-#     eine ID vor)
+# Before the first build:
+#   * wifi: set the SSID/password and the static address below
+#   * api: generate an encryption key (leave empty; `esphome config` suggests
+#     an ID)
 #
 # The USB-Part (VID 0x0483 / PID 0x5740, "STM32 Virtual ComPort") is a
 # byte-exact clone of the real Aldes ConnectBox; `lsusb -v` must be identical.
@@ -18,31 +17,33 @@ substitutions:
   name: aldes-ha-connect
   friendly_name: "Aldes HA-Connect"
 
-  static_ip: 192.168.178.221
+  static_ip: 192.168.178.219
   gateway: 192.168.178.1
   subnet: 255.255.255.0
   dns1: 192.168.178.1
+
+packages:
+  aldes_t_one_0x21: !include components/aldes_cb/presets/aldes_t_one_0x21.yaml
 
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
   comment: "Clone of the Aldes ConnectBox, USB-OTG-HS to the PAC"
+  min_version: 2026.7.4
+  name_add_mac_suffix: false
 
 external_components:
   - source: github://ma-ku/aldes-ha-connect@main
-    components: [ aldes_cb, aldes_cb_services ]
+    refresh: always
+    components:
+      - aldes_cb
+      - aldes_cb_services
 
 esp32:
   # The board must support USB OTG natively (e.g. S3 variants)
   board: esp32-s3-devkitc1-n16r8
   framework:
     type: esp-idf
-
-logger:
-  # UART0 (GPIO43 TX / GPIO44 RX) — USB_SERIAL_JTAG remains free. The log lines from
-  # the library arrive as text_sensor "Log ConnectBox"
-  hardware_uart: UART0
-  level: INFO
 
 wifi:
   ssid: !secret wifi_ssid
@@ -54,17 +55,40 @@ wifi:
     subnet: ${subnet}
     dns1: ${dns1}
 
+web_server:
+  version: 3
+  
 api:
-  # aldes_cb.send/.arm/.stop/.usb_on (services.py)
+  # aldes_cb.write/.write_raw/.flush/.arm/.stop/.usb_on
   custom_services: true
   # text_sensor.frame_event -> Event esphome.aldes_frame
   homeassistant_services: true
 
 ota:
   - platform: esphome
+    password: !secret ota_password
 
-# ------------------------------------------------------------------ USB-Clone
-
+# ------------------------------------------------------------------ USB clone
+#
+# The USB interface is NOT defined as `uart:` or `usb_cdc_acm:` in the YAML.
+# The `aldes_cb` component installs TinyUSB itself and creates the byte-exact
+# descriptors of the real ConnectBox:
+#
+#   VID 0x0483 / PID 0x5740, bcdDevice 0x0200, device class 0x02,
+#   self-powered 100 mA, EP 0x82 (interrupt 8 B), 0x01 OUT / 0x81 IN (bulk 64)
+#
+# An additional `tinyusb:` or `usb_cdc_acm:` block would collide with this
+# class driver: esp_tinyusb can only be installed once, and the built-in CDC
+# descriptors are not byte-identical to the real box.
+#
+# Receive (bulk OUT): `aldes_cb.cpp` assembles the byte stream into frames
+#   FA FD <LEN> FF <opcode> ... FE <sum>
+#   FF FD <LEN> FF <opcode> ... FE <sum>
+# with LEN = total length (including framing) and the sum of all bytes == 0.
+# Every registered frame is stored; only values referenced by a
+# `values.<key>.read` descriptor are decoded. An incomplete frame is discarded
+# after 20 ms of silence. Sending goes exclusively through the entities or API
+# services (write/flush/arm), never directly from a lambda.
 aldes_cb:
   id: cb
   report_window: 25s
@@ -78,28 +102,196 @@ aldes_cb_services:
 sensor:
   - platform: aldes_cb
     aldes_cb_id: cb
-    setpoint_k1:
-      name: "Consigne Zone 1"
-    setpoint_k2:
-      name: "Consigne Zone 2"
-    setpoint_k3:
-      name: "Consigne Zone 3"
-    setpoint_k4:
-      name: "Consigne Zone 4"
-    temperature_k1:
-      name: "Température Zone 1"
-    temperature_k2:
-      name: "Température Zone 2"
-    temperature_k3:
-      name: "Température Zone 3"
-    temperature_k4:
-      name: "Température Zone 4"
-    air_mode:
-      name: "Mode air (brut)"
-    ecs_mode:
-      name: "Mode ECS (brut)"
-    clock:
-      name: "Horloge PAC"
+    aldes_value: k1_temperature
+    name: "K1 Temperatur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k2_temperature
+    name: "K2 Temperatur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k3_temperature
+    name: "K3 Temperatur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k4_temperature
+    name: "K4 Temperatur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k5_temperature
+    name: "K5 Temperatur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k6_temperature
+    name: "K6 Temperatur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: ecs_level
+    name: "Warmwasser Level"
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    icon: mdi:water-percent
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: clock
+    name: "PAC Uhr"
+    device_class: timestamp
+    entity_category: diagnostic
+
+number:
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k1_setpoint
+    name: "K1 Sollwert"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    min_value: 16
+    max_value: 30
+    step: 0.5
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k2_setpoint
+    name: "K2 Sollwert"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    min_value: 16
+    max_value: 30
+    step: 0.5
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k3_setpoint
+    name: "K3 Sollwert"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    min_value: 16
+    max_value: 30
+    step: 0.5
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k4_setpoint
+    name: "K4 Sollwert"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    min_value: 16
+    max_value: 30
+    step: 0.5
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k5_setpoint
+    name: "K5 Sollwert"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    min_value: 16
+    max_value: 30
+    step: 0.5
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: k6_setpoint
+    name: "K6 Sollwert"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    min_value: 16
+    max_value: 30
+    step: 0.5
+    
+datetime:
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: clock
+    name: "PAC Uhr stellen"
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: vacation_departure
+    name: "Urlaub Beginn"
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: vacation_return
+    name: "Urlaub Ende"
+
+select:
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: air_mode
+    name: "Air-Modus"
+    options:
+      - "Aus"
+      - "Komfort Heizung"
+      - "Eco Heizung"
+      - "Prog A Heizung"
+      - "Prog B Heizung"
+      - "Komfort Klima"
+      - "Boost Klima"
+      - "Prog C Klima"
+      - "Prog D Klima"
+    raw_values: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    aldes_value: ecs_mode
+    name: "Warmwassermodus"
+    options: ["Aus", "An", "Boost"]
+    raw_values: [0, 1, 2]
+
+button:
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    name: "Sollwerte senden"
+    aldes_action: flush
+    icon: mdi:thermometer-check
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    name: "Freigeben"
+    aldes_action: arm
+    icon: mdi:lock-open-variant
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    name: "Stopp"
+    aldes_action: stop
+    icon: mdi:stop
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    name: "USB neu"
+    aldes_action: usb_on
+    icon: mdi:usb
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    name: "Urlaub loeschen"
+    aldes_action: vacation_clear
+    icon: mdi:palmtree
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    name: "Hors gel"
+    aldes_action: vacation_freeze
+    icon: mdi:snowflake-alert
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    name: "Zeitprogramm abrufen"
+    aldes_action: request_time_program
+    icon: mdi:calendar-refresh
 
 text_sensor:
   - platform: aldes_cb
@@ -108,54 +300,68 @@ text_sensor:
       name: "Log ConnectBox"
       entity_category: diagnostic
     status:
-      name: "Statut ConnectBox"
+      name: "Status ConnectBox"
       entity_category: diagnostic
     frame:
-      name: "Dernière trame"
+      name: "Letzter Frame"
       entity_category: diagnostic
     frame_event:
-      name: "Événement trame"
-      # Raw Frame as HA-Event, to allow analysis without USB access.
+      name: "Neuer Frame"
+      # Raw frame as an HA event so evaluations can run without USB access.
       on_value:
         - homeassistant.event:
             event: esphome.aldes_frame
             data:
               value: !lambda "return x;"
-
-select:
   - platform: aldes_cb
     aldes_cb_id: cb
-    air_mode_set:
-      name: "Air (à envoyer)"
-    ecs_mode_set:
-      name: "ECS (à envoyer)"
-
-number:
+    aldes_value: air_mode
+    name: "Air-Modus (Text)"
+    format: label
   - platform: aldes_cb
     aldes_cb_id: cb
-    setpoint_k1:
-      name: "Consigne K1 (à envoyer)"
-    setpoint_k2:
-      name: "Consigne K2 (à envoyer)"
-    setpoint_k3:
-      name: "Consigne K3 (à envoyer)"
-    setpoint_k4:
-      name: "Consigne K4 (à envoyer)"
-
-button:
+    computed: vacation_state
+    name: "Urlaubsstatus"
+    icon: mdi:calendar-clock
   - platform: aldes_cb
     aldes_cb_id: cb
-    send_setpoints:
-      name: "Envoyer les consignes"
-    send_air:
-      name: "Envoyer le mode air"
-    send_ecs:
-      name: "Envoyer le mode ECS"
-    vacation_clear:
-      name: "Effacer le mode absence"
-    arm:
-      name: "Armer (1 essai)"
-    stop:
-      name: "Arrêter - USB off"
-    usb_on:
-      name: "USB on (sans rejeu)"
+    computed: time_program
+    program: A
+    name: "Zeitprogramm A"
+    icon: mdi:calendar-clock
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    computed: time_program
+    program: B
+    name: "Zeitprogramm B"
+    icon: mdi:calendar-clock
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    computed: time_program
+    program: C
+    name: "Zeitprogramm C"
+    icon: mdi:calendar-clock
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    computed: time_program
+    program: D
+    name: "Zeitprogramm D"
+    icon: mdi:calendar-clock
+
+binary_sensor:
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    computed: vacation_active
+    name: "Urlaub aktiv"
+    icon: mdi:beach
+  - platform: aldes_cb
+    aldes_cb_id: cb
+    computed: freeze_protection
+    name: "Hors gel aktiv"
+    icon: mdi:snowflake-alert
+
+logger:
+  # UART0 (GPIO43 TX / GPIO44 RX) — USB_SERIAL_JTAG stays free. The Pico log
+  # lines themselves arrive as the `Log ConnectBox` text sensor.
+  level: DEBUG
+  hardware_uart: UART0

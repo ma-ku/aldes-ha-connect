@@ -1,0 +1,168 @@
+# Aldes T.ONE / AquaAir 0x21 preset.
+#
+# Include from a package:
+#
+#   packages:
+#     aldes_t_one_0x21: !include components/aldes_cb/presets/aldes_t_one_0x21.yaml
+#
+# The write templates are the 88-byte Pico TEMPLATE with setpoints/air/ECS
+# blanked (0xFF). The checksum is recomputed by the component before every
+# transmission.
+aldes_cb:
+  frames:
+    - id: report21
+      header: any
+      opcode: 0x21
+      length: 90
+    - id: schedule23
+      header: any
+      opcode: 0x23
+      length: 119
+  write_frames:
+    - id: setpoint
+      opcode: 0x10
+      length: 88
+      checksum: sum8_zero
+      delimiter: 0xFE
+      bytes: &blank
+        [0xFD, 0xFA, 0x58, 0xFF, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0x6C]
+    - id: air
+      opcode: 0x10
+      length: 88
+      checksum: sum8_zero
+      delimiter: 0xFE
+      bytes: *blank
+    - id: ecs
+      opcode: 0x10
+      length: 88
+      checksum: sum8_zero
+      delimiter: 0xFE
+      bytes: *blank
+    - id: vacation
+      opcode: 0x10
+      length: 88
+      checksum: sum8_zero
+      delimiter: 0xFE
+      bytes:
+        [0xFD, 0xFA, 0x58, 0xFF, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0x6C]
+    - id: clock
+      opcode: 0x10
+      length: 88
+      checksum: sum8_zero
+      delimiter: 0xFE
+      bytes:
+        [0xFD, 0xFA, 0x58, 0xFF, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00,
+         0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0x6C]
+    - id: time_program_request
+      opcode: 0x42
+      length: 8
+      checksum: sum8_zero
+      delimiter: 0xFE
+      bytes: [0xFD, 0xFA, 0x08, 0xFF, 0x42, 0x22, 0xFE, 0xA0]
+  values:
+    k1_setpoint:
+      read: {frame: report21, offset: 13, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+      write: {frame: setpoint, offset: 13, format: u16le, size: 2, scale: 0.01, min: 16, max: 30, step: 0.5}
+    k2_setpoint:
+      read: {frame: report21, offset: 15, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+      write: {frame: setpoint, offset: 15, format: u16le, size: 2, scale: 0.01, min: 16, max: 30, step: 0.5}
+    k3_setpoint:
+      read: {frame: report21, offset: 17, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+      write: {frame: setpoint, offset: 17, format: u16le, size: 2, scale: 0.01, min: 16, max: 30, step: 0.5}
+    k4_setpoint:
+      read: {frame: report21, offset: 19, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+      write: {frame: setpoint, offset: 19, format: u16le, size: 2, scale: 0.01, min: 16, max: 30, step: 0.5}
+    k5_setpoint:
+      read: {frame: report21, offset: 21, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+      write: {frame: setpoint, offset: 21, format: u16le, size: 2, scale: 0.01, min: 16, max: 30, step: 0.5}
+    k6_setpoint:
+      read: {frame: report21, offset: 23, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+      write: {frame: setpoint, offset: 23, format: u16le, size: 2, scale: 0.01, min: 16, max: 30, step: 0.5}
+    k7_setpoint:
+      read: {frame: report21, offset: 25, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+      write: {frame: setpoint, offset: 25, format: u16le, size: 2, scale: 0.01, min: 16, max: 30, step: 0.5}
+    k8_setpoint:
+      read: {frame: report21, offset: 27, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+      write: {frame: setpoint, offset: 27, format: u16le, size: 2, scale: 0.01, min: 16, max: 30, step: 0.5}
+    k9_setpoint:
+      read: {frame: report21, offset: 29, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+      write: {frame: setpoint, offset: 29, format: u16le, size: 2, scale: 0.01, min: 16, max: 30, step: 0.5}
+    k1_temperature:
+      read: {frame: report21, offset: 53, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+    k2_temperature:
+      read: {frame: report21, offset: 55, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+    k3_temperature:
+      read: {frame: report21, offset: 57, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+    k4_temperature:
+      read: {frame: report21, offset: 59, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+    k5_temperature:
+      read: {frame: report21, offset: 61, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+    k6_temperature:
+      read: {frame: report21, offset: 63, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+    k7_temperature:
+      read: {frame: report21, offset: 65, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+    k8_temperature:
+      read: {frame: report21, offset: 67, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+    k9_temperature:
+      read: {frame: report21, offset: 69, format: u16le, size: 2, scale: 0.01, invalid: 0xFFFF}
+    air_mode:
+      read: {frame: report21, offset: 81, format: u8, invalid: 0xFF}
+      write:
+        frame: air
+        offset: 81
+        format: u8
+        min: 0
+        max: 8
+        step: 1
+        options:
+          0: "Aus"
+          1: "Komfort Heizung"
+          2: "Eco Heizung"
+          3: "Prog A Heizung"
+          4: "Prog B Heizung"
+          5: "Komfort Klima"
+          6: "Boost Klima"
+          7: "Prog C Klima"
+          8: "Prog D Klima"
+    ecs_mode:
+      read: {frame: report21, offset: 82, format: u8, invalid: 0xFF}
+      write:
+        frame: ecs
+        offset: 82
+        format: u8
+        min: 0
+        max: 2
+        step: 1
+        options:
+          0: "Aus"
+          1: "An"
+          2: "Boost"
+    ecs_level:
+      read: {frame: report21, offset: 73, format: u8, invalid: 0xFF}
+    clock:
+      read: {frame: report21, offset: 77, format: fat_clock}
+      write: {frame: clock, offset: 77, format: fat_clock}
+    vacation_departure:
+      read: {frame: report21, offset: 5, format: fat_clock}
+      write: {frame: vacation, offset: 5, format: fat_clock}
+    vacation_return:
+      read: {frame: report21, offset: 9, format: fat_clock}
+      write: {frame: vacation, offset: 9, format: fat_clock}
+  time_program:
+    frame: schedule23
+    request_template: time_program_request
+    poll_interval: 0s

@@ -1,10 +1,10 @@
-/* Klon der AldesConnect Box — Kontrollfilter (Logik; siehe aldes_gate.h). */
+/* AldesConnect Box clone — control filter (logic; see aldes_gate.h). */
 
 #include <string.h>
 
 #include "aldes_gate.h"
 
-#include "aldes_report21.h"
+#include "aldes_frame.h"
 
 void aldes_gate_disarm(aldes_gate_t *gate) { gate->armed = false; }
 
@@ -30,7 +30,7 @@ uint32_t aldes_cooldown_remaining(uint32_t now_ms, uint32_t last_done_ms) {
   return elapsed >= ALDES_COOLDOWN_MS ? 0u : ALDES_COOLDOWN_MS - elapsed;
 }
 
-/* ------------------------------------------------------------ SEND-Parser */
+/* ------------------------------------------------------------ SEND parser */
 
 static int nibble(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -52,9 +52,9 @@ bool aldes_parse_hex(const char *text, uint8_t *out, uint16_t *len, uint16_t cap
   return true;
 }
 
-/* Streng wie control_protocol.parse_send: "SEND " + Dezimalzahl (ohne
- * Vorzeichen, ueberlaufsicher, != 0) + " " + gerade Anzahl Hexziffern. Der
- * Pico begrenzt auf TX_MAX*2 Ziffern; wir zusaetzlich auf `capacity`. */
+/* Strict like control_protocol.parse_send: "SEND " + decimal number (no sign,
+ * overflow-safe, != 0) + " " + even number of hex digits. The Pico limits to
+ * TX_MAX*2 digits; we additionally limit to `capacity`. */
 bool aldes_parse_send(const char *line, uint32_t *id, uint8_t *out, uint16_t *len, uint16_t capacity) {
   if (strncmp(line, "SEND ", 5) != 0) return false;
   const char *p = line + 5;

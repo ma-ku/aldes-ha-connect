@@ -1,18 +1,18 @@
-/* Klon der AldesConnect Box — Klassentreiber, Framer, Dekodierung und
- * Sende-/Freigabelogik.
+/* AldesConnect Box clone — class driver, framer, decoding, and send/release
+ * logic.
  *
- * Port von firmware/src/cb_cdc_driver.c. Bewusste Abweichungen, alle durch den
- * Transport begruendet (ESP32-S31 = High-Speed-DWC2 statt Full-Speed-Sie805):
+ * Port of firmware/src/cb_cdc_driver.c. Deliberate differences, all justified
+ * by the transport (ESP32-S31 = high-speed DWC2 instead of full-speed Sie805):
  *
- *  1. Kein eingebauter CDC-Treiber (CFG_TUD_CDC=0); dieser Treiber kommt ueber
- *     usbd_app_driver_get_cb(), damit GET_LINE_CODING mit 00 x7 beantwortet
- *     und JEDE Kontrollanfrage protokolliert wird.
- *  2. Auf HS liefert ein 64-Byte-ep ein Bulk-OUT-Paket nicht mehr als
- *     "kurzes Paket" ab; der Framer schliesst erst bei naechster Uebertragung
- *     oder nach INACTIVITY_MS Stille. Der Text "FRAME tronquee" bleibt.
- *  3. Der RX-Puffer ist wegen des DMA-Modus das USB-RAM; zwischen EPAuslesen
- *     und Neuarmierung gibt es daher ein kurzes Fenster. Der Zaehler
- *     rx_rearm_failed (Pico 0) bleibt sichtbar, falls es je zuschlaegt.
+ *  1. No built-in CDC driver (CFG_TUD_CDC=0); this driver is installed through
+ *     usbd_app_driver_get_cb() so that GET_LINE_CODING is answered with 00 x7
+ *     and EVERY control request is logged.
+ *  2. On HS, a 64-byte EP no longer delivers a bulk OUT packet as a "short
+ *     packet"; the framer closes only on the next transfer or after
+ *     INACTIVITY_MS of silence. The text "FRAME truncated" remains.
+ *  3. Because of DMA mode, the RX buffer is USB RAM; there is therefore a short
+ *     window between reading the EP and re-arming it. The rx_rearm_failed
+ *     counter (Pico 0) remains visible if it ever triggers.
  */
 
 #include "aldes_cb.h"
@@ -22,6 +22,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 
@@ -36,134 +37,148 @@
 
 #include "aldes_desc.h"
 
-/* Die CDC-Konstanten kommen aus TinyUSBs class/cdc/cdc.h, das bei
- * CFG_TUD_CDC=0 nicht eingebunden wird. Werte aus USB CDC 1.2 / PSTN 1.2 —
- * dieselben, die die Box auf dem Draht zeigt. */
+/* The CDC constants come from TinyUSB's class/cdc/cdc.h, which is not included
+ * when CFG_TUD_CDC=0. Values from USB CDC 1.2 / PSTN 1.2 — the same ones the
+ * box shows on the wire. */
+
 #ifndef CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL
-#define CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL 0x02
+  #define CDC_COMM_SUBCLASS_ABSTRACT_CONTROL_MODEL 0x02
 #endif
 #ifndef CDC_REQUEST_SET_LINE_CODING
-#define CDC_REQUEST_SET_LINE_CODING 0x20
+  #define CDC_REQUEST_SET_LINE_CODING 0x20
 #endif
 #ifndef CDC_REQUEST_GET_LINE_CODING
-#define CDC_REQUEST_GET_LINE_CODING 0x21
+  #define CDC_REQUEST_GET_LINE_CODING 0x21
 #endif
 #ifndef CDC_REQUEST_SET_CONTROL_LINE_STATE
-#define CDC_REQUEST_SET_CONTROL_LINE_STATE 0x22
+  #define CDC_REQUEST_SET_CONTROL_LINE_STATE 0x22
 #endif
 #ifndef CDC_REQUEST_SEND_BREAK
-#define CDC_REQUEST_SEND_BREAK 0x23
+  #define CDC_REQUEST_SEND_BREAK 0x23
 #endif
 
 #ifdef USE_API
-#include "esphome/components/api/api_server.h"
+  #include "esphome/components/api/api_server.h"
 #endif
 #ifdef USE_API_USER_DEFINED_ACTIONS
-#include "esphome/components/api/custom_api_device.h"
+  #include "esphome/components/api/custom_api_device.h"
 #endif
 
 namespace esphome::aldes_cb {
+
+std::string format_epoch_datetime(float epoch) {
+  if (std::isnan(epoch) || epoch <= 0.0f) return {};
+  const time_t seconds = (time_t) epoch;
+  struct tm tm;
+  if (gmtime_r(&seconds, &tm) == nullptr) return {};
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+           tm.tm_hour, tm.tm_min, tm.tm_sec);
+  return std::string(buf);
+}
 
 extern "C" esp_err_t aldes_usb_install(void);
 extern "C" esp_err_t aldes_usb_uninstall(void);
 extern "C" const char *aldes_variant_name(void);
 
-/* TinyUSB 0.21 (Espressif-Fork) kennt den ISR-Parameter; die Calls aus dem
- * pm-Callback laufen im TinyUSB-Task, nicht im Interrupt. */
+/* TinyUSB 0.21 (Espressif fork) knows the ISR parameter; calls from the PM
+ * callback run in the TinyUSB task, not in the interrupt. */
 constexpr bool IS_ISR = false;
 
 namespace {
 
-static const char *const TAG = "aldes_cb";
+  static const char *const TAG = "aldes_cb";
 
-/* cb_tx.h: 90 s bis zum Abbruch des einen Versuchs. */
-constexpr uint32_t CB_TX_TIMEOUT_MS = ALDES_TX_TIMEOUT_MS;
-constexpr uint32_t TX_MAX = ALDES_TX_MAX;
-/* Stille zwischen zwei OUT-Uebertragungen, danach gilt eine offene Teil-Trame
- * als abgebrochen. Der PAC sendet zusammenhaengend; 20 ms liegt weit ueber
- * einem SOF (1 ms) und weit unter der Berichtskadenz (~20 s). */
-constexpr uint32_t INACTIVITY_MS = 20;
-constexpr size_t FRAME_MAX = 300;
+  /* cb_tx.h: 90 s until the single attempt is aborted. */
+  constexpr uint32_t CB_TX_TIMEOUT_MS = ALDES_TX_TIMEOUT_MS;
+  constexpr uint32_t TX_MAX = ALDES_TX_MAX;
 
-/* Variable der ersten Pico-Experimentreihe: Antwort auf GET_LINE_CODING.
- *   1 -> 00 00 00 00 00 00 00  (was die echte ConnectBox liefert)
- *   0 -> 00 C2 01 00 00 00 08  (115200 8N1, TinyUSB-Default = Kontrollzweig) */
-#ifndef CB_LINE_CODING_ZERO
-#define CB_LINE_CODING_ZERO 1
-#endif
+  /* Silence between two OUT transfers; afterwards an open partial frame is
+   * considered aborted. The PAC sends continuously; 20 ms is far above one SOF
+   * (1 ms) and far below the report cadence (~20 s). */
+  constexpr uint32_t INACTIVITY_MS = 20;
+  constexpr size_t FRAME_MAX = 300;
 
-#if CB_LINE_CODING_ZERO
-uint8_t s_line_coding[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-const char *const s_variant = "B (GET_LINE_CODING = 00 x7, comme la vraie CB)";
-#else
-uint8_t s_line_coding[7] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08};
-const char *const s_variant = "A (GET_LINE_CODING = 115200 8N1, temoin TinyUSB)";
-#endif
+  /* Variable from the first Pico experiment series: response to
+  * GET_LINE_CODING.
+  *   1 -> 00 00 00 00 00 00 00  (what the real ConnectBox returns)
+  *   0 -> 00 C2 01 00 00 00 08  (115200 8N1, TinyUSB default = control branch) */
+  #ifndef CB_LINE_CODING_ZERO
+    #define CB_LINE_CODING_ZERO 1
+  #endif
 
-uint8_t s_set_lc_buf[8];
+  #if CB_LINE_CODING_ZERO
+    uint8_t s_line_coding[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    const char *const s_variant = "B (GET_LINE_CODING = 00 x7, like the real CB)";
+  #else
+    uint8_t s_line_coding[7] = {0x00, 0xC2, 0x01, 0x00, 0x00, 0x00, 0x08};
+    const char *const s_variant = "A (GET_LINE_CODING = 115200 8N1, TinyUSB reference)";
+  #endif
 
-uint8_t s_ep_out = 0;
-uint8_t s_ep_in = 0;
-uint8_t s_ep_notif = 0;
+  uint8_t s_set_lc_buf[8];
 
-/* DMA-faehiger Puffer: im HS/DMA-Modus muss das Ziel im USB-RAM liegen. */
-CFG_TUSB_MEM_SECTION uint8_t s_out_buf[64] CFG_TUSB_MEM_ALIGN;
+  uint8_t s_ep_out = 0;
+  uint8_t s_ep_in = 0;
+  uint8_t s_ep_notif = 0;
 
-/* Nur vom Main-Loop befuellt (tx_start), nie aus TCP/IRQ-Callbacks. */
-CFG_TUSB_MEM_SECTION uint8_t tx_buf[TX_MAX] CFG_TUSB_MEM_ALIGN;
-bool tx_busy = false;
-bool tx_zlp = false;
-uint32_t tx_started = 0;
-uint32_t tx_id = 0;
-uint16_t tx_len = 0;
-const char *tx_state = "IDLE";
+  /* DMA-capable buffer: in HS/DMA mode the destination must be in USB RAM. */
+  CFG_TUSB_MEM_SECTION uint8_t s_out_buf[64] CFG_TUSB_MEM_ALIGN;
 
-/* Diagnose, nur Zaehler und Logzeilen — keine Endpunkt-Schreibzugriffe. */
-uint32_t lc_diag_queued = 0, lc_diag_failed = 0, lc_diag_data = 0, lc_diag_ack = 0, lc_diag_report_ms = 0;
-uint32_t diag_loops = 0, diag_usb_max_us = 0, diag_control_max_us = 0;
-uint32_t diag_last_report = 0, diag_last_loop = 0, diag_loop_gap_max_us = 0;
+  /* Filled only by the main loop (tx_start), never from TCP/IRQ callbacks. */
+  CFG_TUSB_MEM_SECTION uint8_t tx_buf[TX_MAX] CFG_TUSB_MEM_ALIGN;
 
-/* Zaehler — periodisch in der STATUS-Zeile veroeffentlicht (main.c). */
-uint32_t cb_n_get_line_coding = 0;
-uint32_t cb_n_set_line_coding = 0;
-uint32_t cb_n_set_control_line_state = 0;
-uint32_t cb_n_send_break = 0;
-uint32_t cb_n_ctrl_other = 0;
-uint32_t cb_n_out_xfer = 0;
-uint32_t cb_n_out_bytes = 0;
-uint32_t cb_n_out_errors = 0;
-uint32_t cb_n_out_zlp = 0;
-uint32_t cb_n_out_rearm_failed = 0;
-uint32_t cb_n_frames = 0;
-uint32_t cb_n_frames_phase = 0; /* 0x22 gueltig: Phasenwechsel belegt      */
-uint32_t cb_n_frames_live = 0;  /* 0x21 gueltig mit lebenden Werten        */
-uint32_t cb_n_frames_bad = 0;   /* Summe oder Rahmung ungueltig            */
-uint32_t cb_n_truncated = 0;
+  bool tx_busy = false;
+  bool tx_zlp = false;
+  uint32_t tx_started = 0;
+  uint32_t tx_id = 0;
+  uint16_t tx_len = 0;
+  const char *tx_state = "IDLE";
 
-/* ---------------------------------------------------------------- Zustand */
+  /* Diagnostics: counters and log lines only — no endpoint writes. */
+  uint32_t lc_diag_queued = 0, lc_diag_failed = 0, lc_diag_data = 0, lc_diag_ack = 0, lc_diag_report_ms = 0;
+  uint32_t diag_loops = 0, diag_usb_max_us = 0, diag_control_max_us = 0;
+  uint32_t diag_last_report = 0, diag_last_loop = 0, diag_loop_gap_max_us = 0;
 
-/* Alles, was TinyUSB-Task und Main-Loop teilen, steht hier (Name `Internals`
- * ist der Freund von AldesCB). Geschuetzt wird es vom rekursiven Mutex. */
+  /* Counters — periodically published in the STATUS line (main.c). */
+  uint32_t cb_n_get_line_coding = 0;
+  uint32_t cb_n_set_line_coding = 0;
+  uint32_t cb_n_set_control_line_state = 0;
+  uint32_t cb_n_send_break = 0;
+  uint32_t cb_n_ctrl_other = 0;
+  uint32_t cb_n_out_xfer = 0;
+  uint32_t cb_n_out_bytes = 0;
+  uint32_t cb_n_out_errors = 0;
+  uint32_t cb_n_out_zlp = 0;
+  uint32_t cb_n_out_rearm_failed = 0;
+  uint32_t cb_n_frames = 0;
+  uint32_t cb_n_frames_phase = 0; /* valid 0x22: phase change observed       */
+  uint32_t cb_n_frames_live = 0;  /* valid 0x21 with live values             */
+  uint32_t cb_n_frames_bad = 0;   /* invalid checksum or framing             */
+  uint32_t cb_n_truncated = 0;
+
+/* ---------------------------------------------------------------- State */
+
+/* Everything shared by the TinyUSB task and the main loop lives here (the name
+ * `Internals` is a friend of AldesCB). It is protected by the recursive mutex. */
 struct Shared {
+  Shared() { aldes_frame_store_init(&frames); }
+
   SemaphoreHandle_t lock{nullptr};
   AldesCB *owner{nullptr};
 
-  /* Freigabe/Sperre (Main-Loop, Mutex) */
+  /* Release/lockout (main loop, mutex) */
   aldes_gate_t gate{};
   bool have_done = false;
   uint32_t last_done_ms = 0;
 
-  /* Empfangsseite (TinyUSB-Task -> Main-Loop) */
-  bool report_pending = false;
-  aldes_report21_t report{};
-  aldes_report21_t last_good{};
-  uint32_t report_ms = 0;
-  uint32_t last_good_ms = 0;
+  /* Receive side (TinyUSB task -> main loop) */
+  aldes_frame_store_t frames{};
+  uint32_t frame_generation = 0;
   std::string frame_line;
   bool frame_event_pending = false;
   std::string frame_event;
 
-  /* Framer-Zeitstempel fuer die HS-Inaktivenregel */
+  /* Framer timestamp for the HS inactivity rule */
   uint32_t last_rx_ms = 0;
 };
 
@@ -191,7 +206,7 @@ void log_context(const char *fmt, ...) {
   if (s_shared.owner != nullptr) s_shared.owner->log_sink()->publish_state(std::string(line));
 }
 
-/* Pico-Format der Rohhex-Zeilen: prefix + " +NNN:" + 32 Bytes je Zeile. */
+/* Pico format of raw hex lines: prefix + " +NNN:" + 32 bytes per line. */
 void log_hex(const char *prefix, const uint8_t *data, uint32_t len) {
   char line[480];
   uint32_t i = 0;
@@ -215,9 +230,8 @@ void tx_diag(const char *event) {
       (unsigned long) diag_loop_gap_max_us);
 }
 
-/* --------------------------------------------------- Frame-Reassemblierung */
-/* Rahmung: FA FD [LEN] FF [Opcode] ... FE [Summe], LEN = Gesamtlaenge
- * (0x29=41 fuer Hello, 0x70=112, 0xAF=175). */
+// Framing: FA FD [LEN] FF [opcode] ... FE [sum], LEN = total length
+// (0x29=41 for Hello, 0x70=112, 0xAF=175). */
 
 uint8_t s_frame[FRAME_MAX];
 uint16_t s_frame_idx = 0;
@@ -230,12 +244,12 @@ void frame_reset() {
   s_frame_state = 0;
 }
 
-/* Pruefsumme. Der Ordner nannte eine CRC-8 DARC (Init 0xB8, reflektiert
- * 0x9C, xor 0xFF ueber frame[4:-1]); sie passt auf den 41-Byte-Hello, liefert
- * aber 0xDA statt 0x17 auf der oeffentlichen 112-Byte-Trame. Die 8-Bit-Summe
- * passt auf beide: das letzte Byte ist das Zweierkomplement der Summe der
- * vorherigen, also Summe(Trame) == 0 mod 256. Beide werden je Trame
- * protokolliert, damit jeder Lauf die Frage kostenlos entscheidet. */
+/* Checksum. The folder named a CRC-8 DARC (init 0xB8, reflected 0x9C, xor
+ * 0xFF over frame[4:-1]); it matches the 41-byte Hello but produces 0xDA
+ * instead of 0x17 on the public 112-byte frame. The 8-bit sum matches both:
+ * the last byte is the two's complement of the sum of the preceding bytes, so
+ * sum(frame) == 0 mod 256. Both are logged per frame so every run decides the
+ * question for free. */
 uint8_t crc8_darc(const uint8_t *d, uint16_t n) {
   uint8_t crc = 0xB8;
   for (uint16_t i = 0; i < n; i++) {
@@ -256,22 +270,21 @@ void frame_emit() {
   const bool crc_ok = (crc == s_frame[s_frame_len - 1]);
   const bool valid = sum_ok && framing_ok;
 
-  /* Zwei getrennte Orakel, nicht eins.
+  /* Two separate oracles, not one.
    *
-   * Die oeffentliche 112-Byte-0x22, als LE16 gelesen, ergibt 16,00 / 24,00 /
-   * 22,00 / 31,00 Grad und dann Timings und Schwellen: das sind SOLLWERT-
-   * GRENZEN, keine Messungen. Ein 0x22 belegt also einen Phasenwechsel, keine
-   * Live-Anzeige.
+   * The public 112-byte 0x22, read as LE16, yields 16.00 / 24.00 / 22.00 /
+   * 31.00 degrees and then timings and thresholds: those are SETPOINT LIMITS,
+   * not measurements. A 0x22 therefore proves a phase change, not a live
+   * display.
    *
-   * Die lebenden Werte stehen im 0x21: Sollwerte K1-K4 bei D0 07 und Messungen
-   * BD 07 D0 07 E9 07 46 08, also LE16 zwischen 1000 und 3500 (10,00 bis
-   * 35,00 Grad).
+   * The live values are in 0x21: setpoints K1-K4 at D0 07 and measurements
+   * BD 07 D0 07 E9 07 46 08, i.e. LE16 between 1000 and 3500 (10.00 to
+   * 35.00 degrees).
    *
-   * Der Nullkopf der oeffentlichen T.One wird NICHT verlangt: der versionierte
-   * Unterdatensatz FF 21 25 81 08 des Status steht in einer 0x25 und kommt
-   * hier nie als eigene Trame an; ihn zu verlangen schuetzte vor nichts und
-   * verfaelschte einen echten 0x21 im versionierten Dialekt. Der Kopf wird
-   * protokolliert, nicht gefiltert. */
+   * The zero header of the public T.ONE is NOT required: the versioned status
+   * subrecord FF 21 25 81 08 lives in a 0x25 and never arrives here as its own
+   * frame; requiring it protected against nothing and corrupted a real 0x21 in
+   * the versioned dialect. The header is logged, not filtered. */
   const bool phase = valid && (opcode == 0x22);
 
   bool live = false;
@@ -290,20 +303,20 @@ void frame_emit() {
   if (live) cb_n_frames_live++;
 
   char line[400];
-  snprintf(line, sizeof(line), "FRAME #%lu opcode=0x%02X len=%u somme=%s cadrage=%s crc8darc=0x%02X(%s)%s%s",
+  snprintf(line, sizeof(line), "FRAME #%lu opcode=0x%02X len=%u sum=%s framing=%s crc8darc=0x%02X(%s)%s%s",
            (unsigned long) cb_n_frames, opcode, s_frame_len, sum_ok ? "OK" : "KO", framing_ok ? "OK" : "KO", crc,
-           crc_ok ? "OK" : "KO", phase ? "  <<<< 0x22 : CHANGEMENT DE PHASE >>>>" : "",
-           live ? "  <<<< 0x21 : VALEURS VIVANTES >>>>" : "");
+           crc_ok ? "OK" : "KO", phase ? "  <<<< 0x22 : PHASE CHANGE >>>>" : "",
+           live ? "  <<<< 0x21 : LIVE VALUES >>>>" : "");
   log_context("%s", line);
   if (opcode == 0x21 && s_frame_len >= 9) {
-    log_context("      en-tete apres FF 21 : %02X %02X %02X %02X, LE16 en 1000-3500 : %u", s_frame[5], s_frame[6],
+    log_context("      header after FF 21: %02X %02X %02X %02X, LE16 in 1000-3500: %u", s_frame[5], s_frame[6],
                 s_frame[7], s_frame[8], plausibles);
   }
   log_hex("      ", s_frame, s_frame_len);
 
-  /* Home-Assistant-Ereignis: dieselbe Zeile mit den Rohbytes, damit eine
-   * Auswertung in HA ohne USB-Zugriff moeglich bleibt (Ersatz fuer den
-   * RAW-Log des Pico). Es liegt immer nur die juengste Trame bereit. */
+  /* Home Assistant event: the same line with raw bytes so that analysis in HA
+   * remains possible without USB access (replacement for the Pico raw log).
+   * Only the newest frame is ever available. */
   {
     std::string event = "{\"line\":\"";
     event += line;
@@ -325,16 +338,14 @@ void frame_emit() {
     unlock();
   }
 
-  /* Lokaler 0x21: dekodieren und fuer den Main-Loop vormerken. */
-  if (valid && opcode == 0x21 && s_frame_len == ALDES_REPORT21_LEN) {
-    aldes_report21_t decoded;
-    if (aldes_decode21(s_frame, s_frame_len, &decoded) != nullptr) {
-      lock();
-      s_shared.report = decoded;
-      s_shared.report_ms = now_ms();
-      s_shared.report_pending = true;
-      unlock();
+  /* Store the raw frame for the value registry. */
+  if (valid) {
+    const aldes_header_t header = (s_frame[0] == 0xFA) ? ALDES_HEADER_FAFD : ALDES_HEADER_FFFD;
+    lock();
+    if (aldes_frame_store_put(&s_shared.frames, header, s_frame, s_frame_len, now_ms())) {
+      s_shared.frame_generation++;
     }
+    unlock();
   }
   frame_reset();
 }
@@ -344,7 +355,7 @@ void frame_feed(const uint8_t *data, uint32_t len) {
     const uint8_t b = data[i];
     switch (s_frame_state) {
       case 0:
-        if (b == 0xFA) {
+        if (b == 0xFA || b == 0xFF) {
           s_frame[0] = b;
           s_frame_idx = 1;
           s_frame_state = 1;
@@ -357,7 +368,7 @@ void frame_feed(const uint8_t *data, uint32_t len) {
           s_frame_state = 2;
         } else {
           frame_reset();
-          if (b == 0xFA) { /* sofortige Resynchronisation auf ein neues FA */
+          if (b == 0xFA || b == 0xFF) { /* resync on a new header */
             s_frame[0] = b;
             s_frame_idx = 1;
             s_frame_state = 1;
@@ -369,7 +380,7 @@ void frame_feed(const uint8_t *data, uint32_t len) {
         s_frame_len = b;
         s_frame_idx = 3;
         if (s_frame_len < 6 || s_frame_len > FRAME_MAX) {
-          log_context("FRAME longueur aberrante 0x%02X, resynchro", b);
+          log_context("FRAME invalid length 0x%02X, resync", b);
           frame_reset();
         } else {
           s_frame_state = 3;
@@ -389,12 +400,12 @@ void frame_feed(const uint8_t *data, uint32_t len) {
 void frame_flush_inactivity() {
   if (s_frame_state == 0) return;
   cb_n_truncated++;
-  log_context("FRAME tronquee (silence de %u ms a %u/%u octets) -> resynchro", (unsigned) INACTIVITY_MS, s_frame_idx,
+  log_context("FRAME truncated (silence of %u ms at %u/%u bytes) -> resync", (unsigned) INACTIVITY_MS, s_frame_idx,
               s_frame_len);
   frame_reset();
 }
 
-/* -------------------------------------------------- Senden (Main-Loop) */
+/* -------------------------------------------------- Sending (main loop) */
 
 bool tx_start(const uint8_t *data, uint16_t len, uint32_t id) {
   if (!len || len > TX_MAX || tx_busy || !tud_inited() || !tud_mounted() || !s_ep_in) return false;
@@ -423,9 +434,9 @@ bool tx_start(const uint8_t *data, uint16_t len, uint32_t id) {
   return true;
 }
 
-/* Wird beim Timeout und bei STOP gerufen: vollstaendige Deinstallation des
- * Controllers entfernt ausstehende DPRAM-Pakete. Bis zum expliziten USBON
- * bleibt das Geraet abgemeldet — die abgebrochene Anfrage wird nie wiederholt. */
+/* Called on timeout and on STOP: fully uninstalling the controller removes
+ * pending DPRAM packets. Until an explicit USBON the device remains detached —
+ * the aborted request is never retried. */
 void tx_cancel(const char *why) {
   if (!tx_busy) return;
   aldes_usb_uninstall();
@@ -464,10 +475,10 @@ void cb_reset(uint8_t rhport) {
   log_context("USB bus reset");
 }
 
-/* usbd ruft open() interface-weise auf. Ohne IAD und mit CFG_TUD_CDC=0 ist
- * die Kopplung (assoc_itf_count=2) abgeschaltet; wuerden wir beide Interfaces
- * auf einmal konsumieren, bliebe itf2drv[1] unbesetzt und jede Anfrage an
- * Interface 1 ginge in einen stillen STALL — ohne Log. Also je Interface. */
+/* usbd calls open() per interface. Without an IAD and with CFG_TUD_CDC=0 the
+ * association (assoc_itf_count=2) is disabled; if we consumed both interfaces
+ * at once, itf2drv[1] would remain unset and every request to interface 1
+ * would go into a silent STALL — with no log. So handle each interface. */
 uint16_t cb_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_t max_len) {
   uint8_t const *p_desc = (uint8_t const *) itf_desc;
 
@@ -478,7 +489,7 @@ uint16_t cb_open(uint8_t rhport, tusb_desc_interface_t const *itf_desc, uint16_t
     drv_len = (uint16_t) (drv_len + 2 * sizeof(tusb_desc_endpoint_t));
     TU_VERIFY(drv_len <= max_len, 0);
     log_context("OPEN itf data : out=0x%02X in=0x%02X (drv_len=%u)", s_ep_out, s_ep_in, drv_len);
-    /* Empfang sofort; Bulk IN bleibt ohne ausdrueckliche Anfrage stumm. */
+    /* Receive immediately; bulk IN stays silent without an explicit request. */
     if (s_ep_out) {
       TU_ASSERT(usbd_edpt_xfer(rhport, s_ep_out, s_out_buf, sizeof(s_out_buf), IS_ISR), 0);
     }
@@ -519,15 +530,15 @@ bool cb_control_xfer(uint8_t rhport, uint8_t stage, tusb_control_request_t const
                 request->bmRequestType, request->bRequest, request->wValue, request->wIndex, request->wLength);
   }
 
-  /* Nur Klassenanfragen; der Standardkram (GET/SET_INTERFACE) geht zurueck an
-   * usbd, das ihn selbst beantwortet. */
+  /* Class requests only; the standard material (GET/SET_INTERFACE) goes back
+   * to usbd, which answers it itself. */
   if (request->bmRequestType_bit.type != TUSB_REQ_TYPE_CLASS) return false;
 
   switch (request->bRequest) {
     case CDC_REQUEST_GET_LINE_CODING:
       if (stage == CONTROL_STAGE_SETUP) {
         cb_n_get_line_coding++;
-        log_context("  GET_LINE_CODING #%lu -> reponse %02X %02X %02X %02X %02X %02X %02X",
+        log_context("  GET_LINE_CODING #%lu -> response %02X %02X %02X %02X %02X %02X %02X",
                     (unsigned long) cb_n_get_line_coding, s_line_coding[0], s_line_coding[1], s_line_coding[2],
                     s_line_coding[3], s_line_coding[4], s_line_coding[5], s_line_coding[6]);
         const bool queued = tud_control_xfer(rhport, request, s_line_coding, 7);
@@ -568,7 +579,7 @@ bool cb_control_xfer(uint8_t rhport, uint8_t stage, tusb_control_request_t const
     default:
       if (stage == CONTROL_STAGE_SETUP) {
         cb_n_ctrl_other++;
-        log_context("  requete de classe INCONNUE 0x%02X -> stall", request->bRequest);
+        log_context("  unknown class request 0x%02X -> stall", request->bRequest);
       }
       return false;
   }
@@ -591,14 +602,14 @@ bool cb_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t 
       unlock();
       cb_n_out_xfer++;
       cb_n_out_bytes += xferred_bytes;
-      log_context("OUT xfer #%lu, %lu octets", (unsigned long) cb_n_out_xfer, (unsigned long) xferred_bytes);
+      log_context("OUT xfer #%lu, %lu bytes", (unsigned long) cb_n_out_xfer, (unsigned long) xferred_bytes);
       log_hex("   raw", s_out_buf, xferred_bytes);
       frame_feed(s_out_buf, xferred_bytes);
-      /* HS: ein 64-Byte-Paket ist kein "kurzes Paket". Die uebrige Trame
-       * schliesst frame_flush_inactivity() im Main-Loop, wenn Stille eintritt. */
+      /* HS: a 64-byte packet is not a "short packet". The remaining frame is
+       * closed by frame_flush_inactivity() in the main loop when silence occurs. */
     }
-    /* Sofortige Neuarmierung: ein laengeres NAK verschoebe das beobachtete
-     * Timing (Pakete des PAC gingen verloren). */
+    /* Immediate re-arm: a longer NAK would shift the observed timing (PAC
+     * packets would be lost). */
     if (!usbd_edpt_xfer(rhport, s_ep_out, s_out_buf, sizeof(s_out_buf), IS_ISR)) {
       cb_n_out_rearm_failed++;
       log_context("OUT REARM_FAILED count=%lu", (unsigned long) cb_n_out_rearm_failed);
@@ -636,7 +647,7 @@ usbd_class_driver_t const s_cb_driver[] = {{
     "CBCLONE", cb_init, cb_deinit, cb_reset, cb_open, cb_control_xfer, cb_xfer_cb, nullptr, nullptr,
 }};
 
-/* esp_tinyusb-Meldehaken: mount/unmount ergaenzen den Pico-Log. */
+/* esp_tinyusb event hooks: mount/unmount extend the Pico log. */
 void tinyusb_event(tinyusb_event_t *event, void *arg) {
   (void) arg;
   if (event->id == TINYUSB_EVENT_ATTACHED) {
@@ -650,9 +661,9 @@ void tinyusb_event(tinyusb_event_t *event, void *arg) {
   }
 }
 
-/* Einmalige Installation. Nach einem Abbruch (STOP/Timeout/Reset) ruft der
- * Baustein dieselbe Prozedur ueber USBON noch einmal; esp_tinyusb verlangt
- * dafuer den vorherigen Uninstall. */
+/* One-time installation. After an abort (STOP/timeout/reset) the component
+ * calls the same procedure again through USBON; esp_tinyusb requires the
+ * previous uninstall for that. */
 esp_err_t install_tinyusb() {
   const tusb_desc_device_t *device = nullptr;
   const tusb_desc_device_qualifier_t *qualifier = nullptr;
@@ -664,15 +675,15 @@ esp_err_t install_tinyusb() {
 #if SOC_USB_OTG_PERIPH_NUM > 1
   config.port = TINYUSB_PORT_HIGH_SPEED_0;
 #else
-  config.port = TINYUSB_PORT_FULL_SPEED_0; /* der einzige Port des S31 ist HS */
+  config.port = TINYUSB_PORT_FULL_SPEED_0; /* the only port on the S31 is HS */
 #endif
   config.phy = {
       .skip_setup = false,
       .self_powered = true,
-      /* Dauerhaft auf GND, s. esphome/README.md: Auf dem CoreBoard ist kein
-       * VBUS-GPIO verdrahtet; ohne konfigurierten Monitor meldet esp_tinyusb
-       * 2.2.1 den High-Speed-Port aber nie als angeschlossen. Ein konstantes
-       * LOW gilt als "kein Abziehen" (Interrupt nur auf fallende Flanke). */
+      /* Permanently tied to GND, see esphome/README.md: no VBUS GPIO is wired
+       * on the CoreBoard; without a configured monitor, however, esp_tinyusb
+       * 2.2.1 never reports the high-speed port as attached. A constant LOW is
+       * treated as "not unplugged" (interrupt on falling edge only). */
       .vbus_monitor_io = 0,
   };
   config.task = {
@@ -692,7 +703,7 @@ esp_err_t install_tinyusb() {
   config.event_arg = nullptr;
 
   const esp_err_t err = tinyusb_driver_install(&config);
-  aldes_log_printf("USB install port=%d -> %s", (int) config.port, err == ESP_OK ? "OK" : "ECHEC");
+  aldes_log_printf("USB install port=%d -> %s", (int) config.port, err == ESP_OK ? "OK" : "FAILED");
   return err;
 }
 
@@ -702,8 +713,8 @@ esp_err_t install_tinyusb() {
 
 extern "C" {
 
-/* Wird von TinyUSB bei tud_init() gerufen: Anwendungstreiber stehen VOR den
- * eingebauten (TinyUSB 0.21, usbd.c:get_driver). */
+/* Called by TinyUSB at tud_init(): application drivers come BEFORE the
+ * built-in ones (TinyUSB 0.21, usbd.c:get_driver). */
 usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count) {
   *driver_count = 1;
   return s_cb_driver;
@@ -752,8 +763,8 @@ void aldes_diag_loop(uint32_t usb_us, uint32_t control_us) {
   }
 }
 
-/* Testhaken: Kanal-Einspeisung ohne USB (Host-Test; auch von HA-Lambdas aus
- * zur Diagnose mit bekannten Frames nutzbar — rein lesend, kein Senden). */
+/* Test hook: feed the channel without USB (host test; also usable from HA
+ * lambdas for diagnostics with known frames — read-only, no sending). */
 void aldes_test_feed(const uint8_t *data, uint32_t len) {
   lock();
   s_shared.last_rx_ms = now_ms();
@@ -763,18 +774,24 @@ void aldes_test_feed(const uint8_t *data, uint32_t len) {
   frame_feed(data, len);
 }
 
-/* Testhaken: den zuletzt dekodierten 0x21 abholen (einmalig). */
-bool aldes_test_last_report(aldes_report21_t *out) {
+/* Test hook: get the latest frame for header/opcode/len. */
+bool aldes_test_get_frame(aldes_header_t header, uint8_t opcode, uint16_t length, uint8_t *out, uint16_t capacity,
+                          uint16_t *len, uint32_t *age_ms) {
   lock();
-  const bool pending = s_shared.report_pending;
-  if (pending) *out = s_shared.report;
+  const aldes_frame_slot_t *slot = aldes_frame_store_find(&s_shared.frames, header, opcode, length);
+  bool ok = slot != nullptr && slot->len <= capacity;
+  if (ok) {
+    memcpy(out, slot->data, slot->len);
+    if (len != nullptr) *len = slot->len;
+    if (age_ms != nullptr) *age_ms = now_ms() - slot->received_ms;
+  }
   unlock();
-  return pending;
+  return ok;
 }
 
 }  // extern "C"
 
-/* ------------------------------------------------------ Implementierung AldesCB */
+/* ------------------------------------------------------ AldesCB implementation */
 
 bool AldesCB::is_ready() const { return aldes_usb_ready(); }
 
@@ -784,55 +801,82 @@ void TextSink::flush() {
   if (!pending_ || line_.empty()) return;
   pending_ = false;
   for (auto &cb : callbacks_) cb(line_);
-  /* Ohne verbundenen TextSensor bleibt die Zeile im Pico-Log sichtbar. */
+  /* Without a connected text sensor the line remains visible in the Pico log. */
   if (parent_ != nullptr && callbacks_.empty()) parent_->log_line_("%s", line_.c_str());
 }
 
-void FloatSink::flush() {
-  if (!pending_) return;
-  pending_ = false;
-  if (parent_ != nullptr && callbacks_.empty()) {
-    if (std::isnan(value_)) parent_->log_line_("VALEUR indisponible");
-  }
-  for (auto &cb : callbacks_) cb(value_);
+void ValueSink::publish(float value, uint32_t raw, bool valid) {
+  const bool same_value = (std::isnan(value_) && std::isnan(value)) || (value_ == value);
+  if (has_value_ && valid_ == valid && raw_ == raw && same_value) return;
+  value_ = value;
+  raw_ = raw;
+  valid_ = valid;
+  has_value_ = true;
+  pending_ = true;
 }
 
-void IndexSink::control(size_t index) {
-  if (names_.empty()) {
-    if (index >= options_) return;
-  } else if (index >= names_.size()) {
+#ifdef USE_DATETIME_DATETIME
+void ControlDatetime::publish_raw(uint32_t raw) {
+  if (raw == 0) {
+    year_ = 0;
+    month_ = 0;
+    day_ = 0;
+    hour_ = 0;
+    minute_ = 0;
+    second_ = 0;
+    publish_state();
     return;
   }
-  pending_controls_.push_back(index);
+  year_ = (uint16_t) (1980 + ((raw >> 25) & 0x7F));
+  month_ = (uint8_t) ((raw >> 21) & 0x0F);
+  day_ = (uint8_t) ((raw >> 16) & 0x1F);
+  hour_ = (uint8_t) ((raw >> 11) & 0x1F);
+  minute_ = (uint8_t) ((raw >> 5) & 0x3F);
+  second_ = (uint8_t) ((raw & 0x1F) * 2);
+  publish_state();
 }
 
-void IndexSink::control_name(const std::string &name) {
-  for (size_t i = 0; i < names_.size(); i++) {
-    if (names_[i] == name) {
-      pending_controls_.push_back(i);
+void ControlDatetime::control(const datetime::DateTimeCall &call) {
+  if (!control_cb_) return;
+  auto year = call.get_year();
+  auto month = call.get_month();
+  auto day = call.get_day();
+  auto hour = call.get_hour();
+  auto minute = call.get_minute();
+  auto second = call.get_second();
+  if (!year.has_value() || !month.has_value() || !day.has_value() || !hour.has_value() || !minute.has_value() ||
+      !second.has_value())
+    return;
+  control_cb_(*year, *month, *day, *hour, *minute, *second);
+}
+#endif
+
+void ValueSink::flush() {
+  if (!pending_) return;
+  pending_ = false;
+  for (auto &cb : callbacks_) cb(value_, raw_, valid_);
+}
+
+#ifdef USE_SELECT
+void ControlSelect::publish_raw(float raw) {
+  if (std::isnan(raw) || raw < 0) {
+    this->publish_state(std::string());
+    return;
+  }
+  const uint32_t value = (uint32_t) raw;
+  for (size_t i = 0; i < raw_values_.size(); i++) {
+    if (raw_values_[i] == value) {
+      this->publish_state(this->option_at(i));
       return;
     }
   }
-  if (parent_ != nullptr) parent_->log_line_("MODE inconnu : %s", name.c_str());
-}
-
-void IndexSink::flush() {
-  if (pending_) {
-    pending_ = false;
-    const float value = value_;
-    if (parent_ != nullptr && callbacks_.empty() && !std::isnan(value)) {
-      parent_->log_line_("MODE valeur=%u", (unsigned) value);
-    }
-    for (auto &cb : callbacks_) cb(value);
+  if (raw_values_.empty() && value < this->size()) {
+    this->publish_state(this->option_at(value));
+    return;
   }
-  if (!pending_controls_.empty()) {
-    auto pending = std::move(pending_controls_);
-    pending_controls_.clear();
-    for (size_t idx : pending) {
-      for (auto &cb : on_control_) cb(idx);
-    }
-  }
+  this->publish_state(std::string());
 }
+#endif
 
 /* ------------------------------------------------------------------ USB */
 
@@ -847,14 +891,6 @@ void AldesCB::install_usb() {
   if (install_tinyusb() != ESP_OK) ESP_LOGE(TAG, "USBON: Installation fehlgeschlagen");
 }
 
-void AldesCB::set_report_sensor(uint8_t slot, FloatSink *sink) {
-  if (slot < SLOT_COUNT) report_sinks_[slot] = sink;
-}
-
-void AldesCB::set_setpoint_number(uint8_t zone, NumberSink *number) {
-  if (zone >= 1 && zone <= 4) setpoint_numbers_[zone - 1] = number;
-}
-
 float AldesCB::get_setup_priority() const { return setup_priority::LATE; }
 
 void AldesCB::setup() {
@@ -862,31 +898,17 @@ void AldesCB::setup() {
   if (s_shared.lock == nullptr) s_shared.lock = xSemaphoreCreateRecursiveMutex();
   if (log_sink_ == nullptr) log_sink_ = new TextSink(this);
 
-  if (btn_send_setpoints_ != nullptr) btn_send_setpoints_->add_on_press_callback([this]() { this->send_setpoints(); });
-  if (btn_send_air_ != nullptr) btn_send_air_->add_on_press_callback([this]() { this->send_air(); });
-  if (btn_send_ecs_ != nullptr) btn_send_ecs_->add_on_press_callback([this]() { this->send_ecs(); });
-  if (btn_vacation_clear_ != nullptr)
-    btn_vacation_clear_->add_on_press_callback([this]() { this->vacation_clear(); });
-  if (btn_usb_on_ != nullptr) btn_usb_on_->add_on_press_callback([this]() { this->usb_on_from_ui(); });
-  if (btn_arm_ != nullptr) btn_arm_->add_on_press_callback([this]() { this->arm_from_ui(); });
-  if (btn_stop_ != nullptr) btn_stop_->add_on_press_callback([this]() { this->stop_from_ui(); });
-
-  /* Ein Wert aus der HA-Auswahlliste gilt ab dem Moment als gewaehlt. */
-  if (air_select_ != nullptr) air_select_->add_on_control_callback([this](size_t idx) { this->air_selected(idx); });
-  if (ecs_select_ != nullptr) ecs_select_->add_on_control_callback([this](size_t idx) { this->ecs_selected(idx); });
-
   if (services_enabled_) {
     services_ = new AldesCBServices(this);
     services_->setup();
   }
 
-  /* USB einmalig aufbauen, wie setup() in main.c: erst hier, damit alle
-   * Sensoren haengen und die Mount-Zeile im Log-Sink ankommt. */
+  /* Set up USB once, like setup() in main.c. */
   this->init_usb();
 }
 
 void AldesCB::on_shutdown() {
-  /* Der TinyUSB-Task haelt keinen Endpunkt mehr, bevor der Chip neu startet. */
+  /* The TinyUSB task no longer holds an endpoint before the chip restarts. */
   if (tud_inited()) tinyusb_driver_uninstall();
 }
 
@@ -896,6 +918,8 @@ void AldesCB::loop() {
   aldes_frames_flush_inactivity();
   aldes_diag_loop(0, 0);
   publish_(now);
+  service_writes_(now);
+  service_time_program_(now);
 
   if (status_text_ != nullptr && (first_status_ || (uint32_t) (now - last_status_ms_) >= status_period_ms_)) {
     first_status_ = false;
@@ -916,103 +940,110 @@ void AldesCB::loop() {
   unlock();
   if (have_frame) {
     if (frame_text_ != nullptr) frame_text_->publish_state(frame_line);
-    /* Das Ereignis traegt Zeile, Opcode und Rohhex. Der API-Aufruf selbst steht
-     * im YAML (on_value-Lambda auf einem text_sensor mit
-     * fire_homeassistant_event), weil nur die generierte API-Schicht weiss, ob
-     * Events freigeschaltet sind. */
+    /* The event carries line, opcode, and raw hex. The API call itself is in
+     * the YAML (on_value lambda on a text_sensor with
+     * fire_homeassistant_event), because only the generated API layer knows
+     * whether events are enabled. */
     if (frame_event_text_ != nullptr) frame_event_text_->publish_state(frame_event);
   }
 
-  /* Alle Zwischenklassen am Ende des Durchlaufs schieben: Sensoren duerfen nur
-   * hier (Main-Loop) publiziert werden. */
+  /* Flush all intermediate classes at the end of the pass: sensors may only
+   * be published here (main loop). */
   if (log_sink_ != nullptr) log_sink_->flush();
-  for (auto *sink : report_sinks_) {
-    if (sink != nullptr) sink->flush();
+  for (auto &value : values_) {
+    for (auto *sink : value.sinks) {
+      if (sink != nullptr) sink->flush();
+    }
   }
-  if (air_select_ != nullptr) air_select_->flush();
-  if (ecs_select_ != nullptr) ecs_select_->flush();
   if (status_text_ != nullptr) status_text_->flush();
   if (frame_text_ != nullptr) frame_text_->flush();
   if (frame_event_text_ != nullptr) frame_event_text_->flush();
-}
-
-float AldesCB::report_value_(uint8_t slot, const aldes_report21_t &r) const {
-  switch (slot) {
-    case SLOT_SETPOINT_K1:
-    case SLOT_SETPOINT_K2:
-    case SLOT_SETPOINT_K3:
-    case SLOT_SETPOINT_K4: {
-      const aldes_zone21_t &z = r.zone[slot - SLOT_SETPOINT_K1];
-      return z.has_setpoint ? z.setpoint_hundredths / 100.0f : ALDES_NAN;
-    }
-    case SLOT_TEMPERATURE_K1:
-    case SLOT_TEMPERATURE_K2:
-    case SLOT_TEMPERATURE_K3:
-    case SLOT_TEMPERATURE_K4: {
-      const aldes_zone21_t &z = r.zone[slot - SLOT_TEMPERATURE_K1];
-      return z.has_temperature ? z.temperature_hundredths / 100.0f : ALDES_NAN;
-    }
-    case SLOT_AIR:
-      return r.air.raw != 0xFF ? (float) r.air.raw : ALDES_NAN;
-    case SLOT_ECS:
-      return r.ecs.raw != 0xFF ? (float) r.ecs.raw : ALDES_NAN;
-    case SLOT_CLOCK:
-      return r.clock_valid ? (float) pac_clock_to_epoch_(r) : ALDES_NAN;
-    default:
-      return ALDES_NAN;
+  if (vacation_state_text_ != nullptr) vacation_state_text_->flush();
+  for (auto *sink : time_program_text_) {
+    if (sink != nullptr) sink->flush();
   }
 }
 
 void AldesCB::publish_(uint32_t now) {
-  aldes_report21_t report{};
-  bool fresh = false;
-  bool live = false;
-  bool published = false;
   lock();
-  if (s_shared.report_pending) {
-    s_shared.report_pending = false;
-    s_shared.last_good = s_shared.report;
-    s_shared.last_good_ms = s_shared.report_ms;
-    fresh = true;
-    published_good_ = true;
+  for (auto &entry : values_) {
+    if (!entry.has_read) continue;
+    const aldes_frame_slot_t *slot =
+        aldes_frame_store_find(&s_shared.frames, entry.read.header, entry.read.opcode, entry.read.length);
+    const bool fresh = slot != nullptr && (uint32_t) (now - slot->received_ms) <= report_window_s_ * 1000u;
+    float value = ALDES_NAN;
+    uint32_t raw = 0;
+    bool valid = false;
+    if (fresh) aldes_value_decode(&entry.read, slot->data, slot->len, &value, &raw, &valid);
+    for (auto *sink : entry.sinks) {
+      if (sink != nullptr) sink->publish(value, raw, valid);
+    }
   }
-  report = s_shared.last_good;
-  live = s_shared.last_good.present && (uint32_t) (now - s_shared.last_good_ms) <= report_window_s_ * 1000u;
-  published = published_good_;
+
+  float clock_value = ALDES_NAN;
+  float departure_value = ALDES_NAN;
+  float return_value = ALDES_NAN;
+  uint32_t clock_raw = 0;
+  uint32_t departure_raw = 0;
+  uint32_t return_raw = 0;
+  bool clock_valid = false;
+  bool departure_valid = false;
+  bool return_valid = false;
+  const bool have_clock = read_raw_value_("clock", now, &clock_value, &clock_raw, &clock_valid);
+  const bool have_departure =
+      read_raw_value_("vacation_departure", now, &departure_value, &departure_raw, &departure_valid);
+  const bool have_return = read_raw_value_("vacation_return", now, &return_value, &return_raw, &return_valid);
+  if (have_departure && have_return) {
+    const bool departure_ok = departure_valid && (departure_raw == 0 || !std::isnan(departure_value));
+    const bool return_ok = return_valid && (return_raw == 0 || !std::isnan(return_value));
+    const bool clock_ok = have_clock && clock_valid && clock_raw != 0 && !std::isnan(clock_value);
+    const aldes_vacation_mode_t mode =
+        (!departure_ok || !return_ok) ? ALDES_VACATION_INVALID : aldes_vacation_mode(departure_raw, return_raw);
+
+    const char *state = "invalid";
+    switch (mode) {
+      case ALDES_VACATION_NONE:
+        state = "none";
+        break;
+      case ALDES_VACATION_ACTIVE:
+        state = "vacation";
+        break;
+      case ALDES_VACATION_HORS_GEL:
+        state = "hors_gel";
+        break;
+      case ALDES_VACATION_INVALID:
+      default:
+        state = "invalid";
+        break;
+    }
+    const bool vacation_active =
+        aldes_vacation_is_active(mode, departure_raw, return_raw, clock_raw, clock_ok);
+    const bool freeze_protection = aldes_freeze_protection_is_active(mode, departure_raw, clock_raw, clock_ok);
+
+    if (vacation_state_text_ != nullptr) vacation_state_text_->publish_state_if_changed(state);
+#ifdef USE_BINARY_SENSOR
+    if (vacation_active_ != nullptr) vacation_active_->publish_state(vacation_active);
+    if (freeze_protection_ != nullptr) freeze_protection_->publish_state(freeze_protection);
+#endif
+  }
+
+  if (has_time_program_) {
+    const aldes_frame_slot_t *slot = aldes_frame_store_find(
+        &s_shared.frames, time_program_header_, time_program_opcode_, time_program_length_);
+    for (uint8_t program = 0; program < ALDES_TIME_PROGRAM_COUNT; program++) {
+      if (time_program_text_[program] == nullptr) continue;
+      std::string state;
+      if (slot != nullptr) {
+        char buf[256];
+        if (aldes_time_program_format(slot->data, slot->len, program, buf, sizeof(buf))) state = buf;
+      }
+      time_program_text_[program]->publish_state_if_changed(state);
+    }
+  }
   unlock();
-
-  /* Wie reader.snapshot(): ein Bericht gilt nur eine Weile (Pico-Grenze 25 s,
-   * Kadenz ~20 s). Danach werden Sollwerte ungueltig, statt still zu veralten. */
-  if (!fresh && !published) return;
-  for (uint8_t slot = 0; slot < SLOT_COUNT; slot++) {
-    FloatSink *sink = report_sinks_[slot];
-    if (sink == nullptr) continue;
-    sink->publish_state(live ? report_value_(slot, report) : ALDES_NAN);
-  }
-  if (fresh && live) {
-    if (air_select_ != nullptr && report.air.raw != 0xFF) air_select_->publish_state((float) report.air.raw);
-    if (ecs_select_ != nullptr && report.ecs.raw != 0xFF) ecs_select_->publish_state((float) report.ecs.raw);
-  } else if (!live) {
-    if (air_select_ != nullptr) air_select_->publish_state(ALDES_NAN);
-    if (ecs_select_ != nullptr) ecs_select_->publish_state(ALDES_NAN);
-  }
 }
 
-time_t AldesCB::pac_clock_to_epoch_(const aldes_report21_t &r) const {
-  /* DOS/FAT-Zeit ist lokale PAC-Zeit ohne Zeitzone. Wir bilden daraus einen
-   * UTC-Epochenwert ueber days_from_civil(); die Grenze ist dokumentiert. */
-  int64_t y = r.clock_year;
-  const int64_t m = r.clock_month;
-  const int64_t era_y = y - (m <= 2 ? 1 : 0);
-  const int64_t era = (era_y >= 0 ? era_y : era_y - 399) / 400;
-  const int64_t yoe = era_y - era * 400;
-  const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + r.clock_day - 1;
-  const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  const int64_t days = era * 146097 + doe - 719468;
-  return (time_t) (days * 86400 + (int64_t) r.clock_hour * 3600 + (int64_t) r.clock_minute * 60 + r.clock_second);
-}
-
-/* ---------------------------------------------------------- Befehle */
+/* ---------------------------------------------------------- Commands */
 
 void AldesCB::log_line_(const char *fmt, ...) {
   char line[480];
@@ -1028,15 +1059,16 @@ std::string AldesCB::status_line() {
   char line[400];
   snprintf(
       line, sizeof(line),
-      "STATUS mounted=%d | GET_LC=%lu SET_LC=%lu SET_CLS=%lu BREAK=%lu autres=%lu | OUT "
-      "xfer=%lu octets=%lu | trames=%lu dont phase(0x22)=%lu live(0x21)=%lu invalides=%lu tronquees=%lu "
-      "| log perdus=0 | rx_errors=%lu rx_zlp=%lu rx_rearm_failed=%lu",
+      "STATUS mounted=%d | GET_LC=%lu SET_LC=%lu SET_CLS=%lu BREAK=%lu other=%lu | OUT "
+      "xfer=%lu bytes=%lu | frames=%lu of which phase(0x22)=%lu live(0x21)=%lu invalid=%lu truncated=%lu "
+      "| lost logs=0 | rx_errors=%lu rx_zlp=%lu rx_rearm_failed=%lu | values=%u pending=%u templates=%u",
       aldes_usb_mounted() ? 1 : 0, (unsigned long) cb_n_get_line_coding, (unsigned long) cb_n_set_line_coding,
       (unsigned long) cb_n_set_control_line_state, (unsigned long) cb_n_send_break, (unsigned long) cb_n_ctrl_other,
       (unsigned long) cb_n_out_xfer, (unsigned long) cb_n_out_bytes, (unsigned long) cb_n_frames,
       (unsigned long) cb_n_frames_phase, (unsigned long) cb_n_frames_live, (unsigned long) cb_n_frames_bad,
       (unsigned long) cb_n_truncated, (unsigned long) cb_n_out_errors, (unsigned long) cb_n_out_zlp,
-      (unsigned long) cb_n_out_rearm_failed);
+      (unsigned long) cb_n_out_rearm_failed, (unsigned) values_.size(), (unsigned) pending_writes_.size(),
+      (unsigned) templates_.count);
   return std::string(line);
 }
 
@@ -1061,90 +1093,296 @@ bool AldesCB::send_allowed_(std::string *why) {
   return true;
 }
 
-void AldesCB::submit_frame_(const uint8_t *frame, size_t len, const char *action) {
+bool AldesCB::submit_frame_(const uint8_t *frame, size_t len, const char *action) {
   const uint32_t now = now_ms();
   std::string why;
   if (!send_allowed_(&why)) {
-    this->log_line_("SEND %s refus (%s)", action, why.c_str());
-    return;
+    this->log_line_("SEND %s refused (%s)", action, why.c_str());
+    return false;
   }
   uint32_t id = 0;
   lock();
   id = aldes_gate_next_id(&s_shared.gate);
   aldes_gate_arm(&s_shared.gate, now);
-  /* Freigabe sofort verbrauchen: genau ein Versuch. */
+  /* Consume the release immediately: exactly one attempt. */
   aldes_gate_take(&s_shared.gate, now, id);
   unlock();
-  char hex[ALDES_WRITE10_LEN * 2 + 1];
+  char hex[ALDES_FRAME_MAX * 2 + 1];
   aldes_hex_encode(frame, (uint16_t) len, hex, sizeof(hex));
   this->log_line_("ACTION %s id=%lu frame=%s", action, (unsigned long) id, hex);
   if (!aldes_tx_start_public(frame, (uint16_t) len, id)) {
     this->log_line_("ACTION %s id=%lu ERR NOT_SUBMITTED ID_CONSUMED", action, (unsigned long) id);
+    return false;
   }
+  return true;
 }
 
-void AldesCB::request_send_(uint8_t kind, float value, uint8_t zone) {
-  uint8_t frame[ALDES_WRITE10_LEN];
-  bool ok = false;
-  const char *action = "?";
-  switch (kind) {
-    case 0:
-      ok = aldes_frame_setpoint(zone, value, frame);
-      action = "SETPOINT";
-      break;
-    case 1:
-      ok = aldes_frame_air((unsigned) value, frame);
-      action = "AIR";
-      break;
-    case 2:
-      ok = aldes_frame_ecs((unsigned) value, frame);
-      action = "ECS";
-      break;
-    case 3:
-      ok = aldes_frame_vacation_clear(frame);
-      action = "VACATION_CLEAR";
-      break;
-    default:
-      break;
+AldesCB::ValueEntry *AldesCB::find_value_(const std::string &name) {
+  for (auto &entry : values_) {
+    if (entry.name == name) return &entry;
   }
-  if (!ok) {
-    this->log_line_("SEND kind=%u valeur=%.2f zone=%u hors plage", kind, value, zone);
-    return;
-  }
-  this->submit_frame_(frame, sizeof(frame), action);
+  return nullptr;
 }
 
-void AldesCB::send_setpoints() {
-  /* Vier Frames = vier Versuche. Die Pico-Workbench haette sie einzeln mit je
-   * frischer Freigabe gesendet; hier laufen sie direkt nacheinander, mit dem
-   * 45-s-Riegel nur vor dem ersten (die Sperre startet erst nach "done"). */
-  for (uint8_t zone = 1; zone <= 4; zone++) {
-    NumberSink *number = setpoint_numbers_[zone - 1];
-    if (number == nullptr || !number->has()) {
-      this->log_line_("SEND SETPOINT K%u non envoye (valeur non choisie)", zone);
+bool AldesCB::read_raw_value_(const std::string &name, uint32_t now, float *value, uint32_t *raw, bool *valid) {
+  for (auto &entry : values_) {
+    if (entry.name != name || !entry.has_read) continue;
+    const aldes_frame_slot_t *slot =
+        aldes_frame_store_find(&s_shared.frames, entry.read.header, entry.read.opcode, entry.read.length);
+    if (slot == nullptr || (uint32_t) (now - slot->received_ms) > report_window_s_ * 1000u) return false;
+    return aldes_value_decode(&entry.read, slot->data, slot->len, value, raw, valid);
+  }
+  return false;
+}
+
+void AldesCB::register_value(const aldes_value_desc_t &desc) {
+  if (desc.name == nullptr) return;
+  ValueEntry *entry = find_value_(desc.name);
+  if (entry == nullptr) {
+    values_.emplace_back();
+    entry = &values_.back();
+    entry->name = desc.name;
+  }
+  entry->has_read = desc.has_read;
+  if (desc.has_read) {
+    entry->read = desc.read;
+    lock();
+    const int index =
+        aldes_frame_store_register(&s_shared.frames, desc.read.header, desc.read.opcode, desc.read.length);
+    unlock();
+    if (index < 0) this->log_line_("VALUE %s: frame store full", desc.name);
+  }
+  entry->has_write = desc.has_write;
+  if (desc.has_write) entry->write = desc.write;
+}
+
+bool AldesCB::add_value_sink(const std::string &name, ValueSink *sink) {
+  ValueEntry *entry = find_value_(name);
+  if (entry == nullptr) {
+    this->log_line_("VALUE %s: unbekannt", name.c_str());
+    return false;
+  }
+  entry->sinks.push_back(sink);
+  return true;
+}
+
+bool AldesCB::register_write_template(const aldes_write_template_t &tmpl) {
+  return aldes_template_register(&templates_, &tmpl) >= 0;
+}
+
+void AldesCB::queue_write_(ValueEntry *entry, float value, uint32_t raw, bool raw_mode) {
+  const uint32_t now = now_ms();
+  for (auto &pending : pending_writes_) {
+    if (pending.name == entry->name) {
+      pending.value = value;
+      pending.raw = raw;
+      pending.raw_mode = raw_mode;
+      pending.changed_ms = now;
+      pending_since_ms_ = now;
+      return;
+    }
+  }
+  pending_writes_.push_back({entry->name, value, raw, raw_mode, now});
+  pending_since_ms_ = now;
+}
+
+bool AldesCB::request_write(const std::string &name, float value) {
+  ValueEntry *entry = find_value_(name);
+  if (entry == nullptr || !entry->has_write) {
+    this->log_line_("WRITE %s: no write field", name.c_str());
+    return false;
+  }
+  if (!aldes_value_validate(&entry->write, value)) {
+    this->log_line_("WRITE %s=%.3f: out of range", name.c_str(), value);
+    return false;
+  }
+  queue_write_(entry, value, 0, false);
+  return true;
+}
+
+bool AldesCB::request_write_raw(const std::string &name, uint32_t raw) {
+  ValueEntry *entry = find_value_(name);
+  if (entry == nullptr || !entry->has_write) {
+    this->log_line_("WRITE %s: no write field", name.c_str());
+    return false;
+  }
+  queue_write_(entry, ALDES_NAN, raw, true);
+  return true;
+}
+
+void AldesCB::service_writes_(uint32_t now) {
+  if (pending_writes_.empty() || !auto_write_) return;
+  if ((uint32_t) (now - pending_since_ms_) < write_delay_ms_) return;
+  std::string why;
+  if (!send_allowed_(&why)) return;
+  this->flush_writes_();
+}
+
+bool AldesCB::flush_writes_() {
+  if (pending_writes_.empty()) return true;
+  for (size_t i = 0; i < pending_writes_.size();) {
+    const std::string name = pending_writes_[i].name;
+    ValueEntry *entry = find_value_(name);
+    if (entry == nullptr || !entry->has_write) {
+      pending_writes_.erase(pending_writes_.begin() + i);
       continue;
     }
-    this->request_send_(0, number->state(), zone);
+    const uint8_t template_index = entry->write.template_index;
+    if (template_index >= templates_.count) {
+      this->log_line_("WRITE %s: template %u missing", name.c_str(), (unsigned) template_index);
+      pending_writes_.erase(pending_writes_.begin() + i);
+      continue;
+    }
+    const aldes_write_template_t *tmpl = &templates_.templates[template_index];
+    if (tmpl->bytes == nullptr || tmpl->length > ALDES_FRAME_MAX) {
+      this->log_line_("WRITE %s: invalid template", name.c_str());
+      pending_writes_.erase(pending_writes_.begin() + i);
+      continue;
+    }
+    uint8_t frame[ALDES_FRAME_MAX];
+    memcpy(frame, tmpl->bytes, tmpl->length);
+    for (const auto &pending : pending_writes_) {
+      ValueEntry *pending_entry = find_value_(pending.name);
+      if (pending_entry == nullptr || !pending_entry->has_write ||
+          pending_entry->write.template_index != template_index) {
+        continue;
+      }
+      const bool ok = pending.raw_mode
+                          ? aldes_value_encode_raw(&pending_entry->write, pending.raw, frame, tmpl->length)
+                          : aldes_value_encode(&pending_entry->write, pending.value, frame, tmpl->length);
+      if (!ok) this->log_line_("WRITE %s: value cannot be encoded", pending.name.c_str());
+    }
+    if (!aldes_template_seal(tmpl, frame, tmpl->length)) {
+      this->log_line_("WRITE template %s: seal failed", tmpl->name);
+      pending_writes_.erase(pending_writes_.begin() + i);
+      continue;
+    }
+    if (!this->submit_frame_(frame, tmpl->length, tmpl->name)) return false;
+    for (size_t j = 0; j < pending_writes_.size();) {
+      ValueEntry *pending_entry = find_value_(pending_writes_[j].name);
+      if (pending_entry != nullptr && pending_entry->has_write &&
+          pending_entry->write.template_index == template_index) {
+        pending_writes_.erase(pending_writes_.begin() + j);
+      } else {
+        j++;
+      }
+    }
+    return true;
   }
+  return true;
 }
 
-void AldesCB::send_air() {
-  if (!air_choice_set_) {
-    this->log_line_("SEND AIR non envoye (mode non choisi)");
+void AldesCB::flush_writes() {
+  std::string why;
+  if (!send_allowed_(&why)) {
+    this->log_line_("FLUSH refused (%s)", why.c_str());
     return;
   }
-  this->request_send_(1, (float) air_choice_, 0);
+  this->flush_writes_();
 }
 
-void AldesCB::send_ecs() {
-  if (!ecs_choice_set_) {
-    this->log_line_("SEND ECS non envoye (mode non choisi)");
-    return;
+void AldesCB::vacation_clear() {
+  for (auto it = pending_writes_.begin(); it != pending_writes_.end();) {
+    if (it->name == "vacation_departure" || it->name == "vacation_return") {
+      it = pending_writes_.erase(it);
+    } else {
+      ++it;
+    }
   }
-  this->request_send_(2, (float) ecs_choice_, 0);
+  if (this->request_write_raw("vacation_departure", 0) && this->request_write_raw("vacation_return", 0)) {
+    this->flush_writes();
+  }
 }
 
-void AldesCB::vacation_clear() { this->request_send_(3, 0.0f, 0); }
+bool AldesCB::vacation_freeze() {
+  uint32_t departure_raw = 0;
+  bool have_departure = false;
+  for (auto &pending : pending_writes_) {
+    if (pending.name != "vacation_departure") continue;
+    if (pending.raw_mode) {
+      departure_raw = pending.raw;
+      have_departure = departure_raw != 0;
+    } else {
+      ValueEntry *entry = this->find_value_("vacation_departure");
+      uint8_t encoded[ALDES_FRAME_MAX] = {};
+      if (entry != nullptr && entry->has_write && entry->write.offset + 4 <= sizeof(encoded) &&
+          aldes_value_encode(&entry->write, pending.value, encoded, sizeof(encoded))) {
+        const uint8_t *field = encoded + entry->write.offset;
+        departure_raw = (uint32_t) field[0] | ((uint32_t) field[1] << 8) | ((uint32_t) field[2] << 16) |
+                        ((uint32_t) field[3] << 24);
+        have_departure = departure_raw != 0;
+      }
+    }
+    break;
+  }
+  if (!have_departure) {
+    float departure_value = ALDES_NAN;
+    bool departure_valid = false;
+    lock();
+    have_departure = read_raw_value_("vacation_departure", now_ms(), &departure_value, &departure_raw,
+                                     &departure_valid) &&
+                     departure_valid && departure_raw != 0;
+    unlock();
+  }
+  if (!have_departure) {
+    this->log_line_("FROST PROTECTION: no departure date");
+    return false;
+  }
+  if (!this->request_write_raw("vacation_departure", departure_raw)) return false;
+  if (!this->request_write_raw("vacation_return", 0)) return false;
+  this->flush_writes();
+  return true;
+}
+
+bool AldesCB::submit_template(const char *name) {
+  const aldes_write_template_t *tmpl = aldes_template_find(&templates_, name);
+  if (tmpl == nullptr) {
+    this->log_line_("TEMPLATE %s: unknown", name != nullptr ? name : "(null)");
+    return false;
+  }
+  uint8_t frame[ALDES_FRAME_MAX];
+  if (tmpl->length > sizeof(frame)) return false;
+  memcpy(frame, tmpl->bytes, tmpl->length);
+  if (!aldes_template_seal(tmpl, frame, tmpl->length)) {
+    this->log_line_("TEMPLATE %s: seal failed", name);
+    return false;
+  }
+  return this->submit_frame_(frame, tmpl->length, name);
+}
+
+void AldesCB::set_time_program_frame(aldes_header_t header, uint8_t opcode, uint16_t length) {
+  has_time_program_ = true;
+  time_program_header_ = header;
+  time_program_opcode_ = opcode;
+  time_program_length_ = length;
+  lock();
+  const int index = aldes_frame_store_register(&s_shared.frames, header, opcode, length);
+  unlock();
+  if (index < 0) this->log_line_("TIME PROGRAM: frame store full");
+}
+
+void AldesCB::set_time_program_request_template(const char *name) {
+  time_program_request_template_ = name != nullptr ? name : "";
+}
+
+bool AldesCB::request_time_program() {
+  if (time_program_request_template_.empty()) {
+    this->log_line_("TIME PROGRAM: request template not configured");
+    return false;
+  }
+  return this->submit_template(time_program_request_template_.c_str());
+}
+
+void AldesCB::service_time_program_(uint32_t now) {
+  if (time_program_poll_ms_ == 0 || time_program_request_template_.empty()) return;
+  if (!time_program_poll_due_ && (uint32_t) (now - last_time_program_poll_ms_) < time_program_poll_ms_) return;
+  std::string why;
+  if (!send_allowed_(&why)) return;
+  if (this->request_time_program()) {
+    time_program_poll_due_ = false;
+    last_time_program_poll_ms_ = now;
+  }
+}
 
 void AldesCB::arm_from_ui() {
   std::string why;
@@ -1156,6 +1394,10 @@ void AldesCB::arm_from_ui() {
   aldes_gate_arm(&s_shared.gate, now_ms());
   unlock();
   this->log_line_("ARM OK ONE_ATTEMPT 30000ms");
+  if (!pending_writes_.empty()) {
+    pending_since_ms_ = now_ms() - write_delay_ms_;
+    this->flush_writes_();
+  }
 }
 
 void AldesCB::stop_from_ui() {
@@ -1202,6 +1444,10 @@ std::string AldesCB::exec_workbench_line(const std::string &line) {
     lock();
     aldes_gate_arm(&s_shared.gate, now_ms());
     unlock();
+    if (!pending_writes_.empty()) {
+      pending_since_ms_ = now_ms() - write_delay_ms_;
+      this->flush_writes_();
+    }
     return "OK ARM ONE_ATTEMPT 30000ms\n";
   }
   if (line == "STOP") {
@@ -1234,40 +1480,39 @@ std::string AldesCB::exec_workbench_line(const std::string &line) {
   return "OK SUBMITTED\n";
 }
 
-/* ------------------------------------------------------------ HA-Dienste */
+/* ------------------------------------------------------------ HA services */
 
 void AldesCBServices::setup() {
 #ifdef USE_API_USER_DEFINED_ACTIONS
-  /* Vier Dienste wie die Workbench der Pico-Variante. `send` akzeptiert die
-   * Aktionsnamen der Frames; alles andere wird abgewiesen, bevor gesendet
-   * wird. */
-  using SendService = api::CustomAPIDeviceService<AldesCBServices, std::string, float, int32_t>;
-  using ArmService = api::CustomAPIDeviceService<AldesCBServices>;
+  using WriteService = api::CustomAPIDeviceService<AldesCBServices, std::string, float>;
+  using WriteRawService = api::CustomAPIDeviceService<AldesCBServices, std::string, int32_t>;
+  using SimpleService = api::CustomAPIDeviceService<AldesCBServices>;
   api::global_api_server->register_user_service(
-      new SendService("send", std::array<std::string, 3>{"action", "value", "zone"}, this,
-                      &AldesCBServices::on_send));
+      new WriteService("write", std::array<std::string, 2>{"name", "value"}, this, &AldesCBServices::on_write));
   api::global_api_server->register_user_service(
-      new ArmService("arm", std::array<std::string, 0>{}, this, &AldesCBServices::on_arm));
+      new WriteRawService("write_raw", std::array<std::string, 2>{"name", "value"}, this,
+                          &AldesCBServices::on_write_raw));
   api::global_api_server->register_user_service(
-      new ArmService("stop", std::array<std::string, 0>{}, this, &AldesCBServices::on_stop));
+      new SimpleService("flush", std::array<std::string, 0>{}, this, &AldesCBServices::on_flush));
   api::global_api_server->register_user_service(
-      new ArmService("usb_on", std::array<std::string, 0>{}, this, &AldesCBServices::on_usb_on));
+      new SimpleService("arm", std::array<std::string, 0>{}, this, &AldesCBServices::on_arm));
+  api::global_api_server->register_user_service(
+      new SimpleService("stop", std::array<std::string, 0>{}, this, &AldesCBServices::on_stop));
+  api::global_api_server->register_user_service(
+      new SimpleService("usb_on", std::array<std::string, 0>{}, this, &AldesCBServices::on_usb_on));
 #endif
 }
 
-void AldesCBServices::on_send(std::string action, float value, int32_t zone) {
-  if (parent_ == nullptr) return;
-  if (action == "setpoint") {
-    parent_->request_send_(0, value, (uint8_t) zone);
-  } else if (action == "air") {
-    parent_->request_send_(1, value, 0);
-  } else if (action == "ecs") {
-    parent_->request_send_(2, value, 0);
-  } else if (action == "vacation_clear") {
-    parent_->request_send_(3, 0.0f, 0);
-  } else {
-    parent_->log_line_("SEND %s refus (ACTION_INCONNUE)", action.c_str());
-  }
+void AldesCBServices::on_write(std::string name, float value) {
+  if (parent_ != nullptr) parent_->request_write(name, value);
+}
+
+void AldesCBServices::on_write_raw(std::string name, int32_t raw) {
+  if (parent_ != nullptr) parent_->request_write_raw(name, (uint32_t) raw);
+}
+
+void AldesCBServices::on_flush() {
+  if (parent_ != nullptr) parent_->flush_writes();
 }
 
 void AldesCBServices::on_arm() {
@@ -1283,12 +1528,15 @@ void AldesCBServices::on_usb_on() {
 }
 
 void AldesCB::dump_config() {
-  ESP_LOGCONFIG(TAG, "AldesConnect-Box-Klon (ESP32-S31, HS):");
-  ESP_LOGCONFIG(TAG, "  Variante: %s", aldes_variant_name());
-  ESP_LOGCONFIG(TAG, "  0x21-Fenster: %u s, STATUS-Kadenz: %u ms", (unsigned) report_window_s_,
+  ESP_LOGCONFIG(TAG, "AldesConnect Box clone (ESP32-S31, HS):");
+  ESP_LOGCONFIG(TAG, "  Variant: %s", aldes_variant_name());
+  ESP_LOGCONFIG(TAG, "  0x21 window: %u s, STATUS cadence: %u ms", (unsigned) report_window_s_,
                 (unsigned) status_period_ms_);
-  ESP_LOGCONFIG(TAG, "  45-s-Riegel: %u ms, ARM-Fenster: %u ms, TX-Timeout: %u ms", (unsigned) ALDES_COOLDOWN_MS,
+  ESP_LOGCONFIG(TAG, "  45 s lockout: %u ms, ARM window: %u ms, TX timeout: %u ms", (unsigned) ALDES_COOLDOWN_MS,
                 (unsigned) ALDES_ARM_WINDOW_MS, (unsigned) ALDES_TX_TIMEOUT_MS);
+  ESP_LOGCONFIG(TAG, "  Values: %u, Templates: %u, Pending: %u", (unsigned) values_.size(),
+                (unsigned) templates_.count, (unsigned) pending_writes_.size());
+  ESP_LOGCONFIG(TAG, "  write_delay=%u ms, auto_write=%d", (unsigned) write_delay_ms_, auto_write_ ? 1 : 0);
 }
 
 }  // namespace esphome::aldes_cb
